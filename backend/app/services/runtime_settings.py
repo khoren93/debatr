@@ -84,7 +84,9 @@ class Levers(BaseModel):
     trending_shown_topics: int = Field(default=50, ge=1, le=100)
     # The topic writer (trending lists, AI topic ideas) and the trending lists' safety review.
     topic_model: str = Field(default="anthropic/claude-haiku-5.5", min_length=1, max_length=120)
-    topic_review_model: str = Field(default="google/gemini-2.5-flash", min_length=1, max_length=120)
+    topic_review_model: str = Field(
+        default="google/gemini-3.5-flash-lite", min_length=1, max_length=120
+    )
     # Visits (services/audience): the presence beacon at all, and how long a visit keeps its IP
     # and User-Agent (0: for good).
     analytics_enabled: bool = True

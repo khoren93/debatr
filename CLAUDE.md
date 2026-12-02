@@ -523,15 +523,18 @@ docker compose exec api python -m app.manage credits user@example.com 5 --reason
    debate goes on.
    `StreamChunk.model` is the model that answered. `openrouter/free` picks a random free model
    per request, so `services/free_router` pins the `:free` model of a participant's first real
-   answer (≥ 20 words, no guard/safety classifier — the router picks those too; a classifier
+   answer (at least `free_router.min_words`: 8–20 by the turn's length,
+   8 for the host; no guard/safety classifier — the router picks those too; a classifier
    pick is dropped at the stream's first chunk before any text is published, and a too-short
    router answer is asked again, `ROUTER_TRIES`; a try after streamed text re-sends
    `turn_started` so viewers restart the turn) in
    `DebateParticipant.model_id` (lineup, gallery filter, leaderboard, video
    via `resolved_participants`); `config_json` keeps the router, so remixes/drafts ask it again
    (`ParticipantOut.router`). A pinned model that fails before writing anything falls back to the
-   router for that turn (free models often 429 upstream). When the router picks a classifier on
-   every try of a turn, a `:free` model that argued well in the last week answers instead and is
+   router for that turn (free models often 429 upstream). A Free Router
+   participant's model without any text for `FREE_FIRST_TEXT_TIMEOUT` (90 s; never a chosen model)
+   counts as failed. When the router gives nothing usable (classifiers, an error, silence, too few
+   words), a `:free` model that argued well in the last 30 days answers instead and is
    pinned (`free_router.fallback_models`, from `provider_usage`). `Turn.model_used` = the model that
    answered for router turns, the configured id otherwise. Names stay "Free Router A/B" (the
    host introduces them before any debater speaks).
@@ -1125,7 +1128,7 @@ OpenRouter key cannot resume on the system key (409); media goes back to `none`.
 - Safety, three layers, all strict: `BLOCKED_TERMS` (sexual content, violence/gore, tragedies,
   suicide…) on every headline before the model sees it and on the generated text, then a second
   focused review call (`SAFETY_RULES`, "when in doubt, reject") by another model (lever
-  `topic_review_model`, env `TOPIC_REVIEW_MODEL`: Gemini 2.5 Flash), so the writer never judges
+  `topic_review_model`, env `TOPIC_REVIEW_MODEL`: Gemini 3.5 Flash Lite), so the writer never judges
   its own topics. No usable review answer → the batch is not saved (fails closed) and visitors keep
   the previous one. Admin: Trending topics → Hide; Trending batches → "Build a new batch now";
   Settings → Topics (the four levers; the model levers use the wizard's `ModelPicker`).
@@ -1210,7 +1213,10 @@ OpenRouter key cannot resume on the system key (409); media goes back to `none`.
   `USD_PER_1K_CHARS`, `meta_json.estimated`), `ok` + `error_kind` (`usage.classify_error`),
   `duration_ms`. Written only by `media/llm.py` (`complete` / `complete_message` /
   `generate_image`, each with a required `purpose`), `orchestrator._generate` (every try,
-  `_book`) and the TTS step (`jobs._book_tts`). New provider calls must go through these. The
+  `_book`) and the TTS step (`jobs._book_tts`). Service calls
+  (`llm.SERVICE_PURPOSES`) whose model left OpenRouter (404), or whose `:free` model failed in any
+  way, are asked once more of `SERVICE_FALLBACK_MODELS` (a free one's stand-in on the system key).
+  New provider calls must go through these. The
   debate comes from `@usage.attributed` jobs via a context variable (an account outside a
   debate from `usage.on_behalf_of`); worker thread pools use `usage.ContextThreadPool` so it
   reaches sketches / pictures / fact-checks. Booking never fails
@@ -1342,7 +1348,8 @@ OpenRouter key cannot resume on the system key (409); media goes back to `none`.
   its job; `check_alerts_job` (scheduler, every 5 min) gathers facts and `decide` (pure) raises:
   5+ failed console sign-ins in 15 min, newly flagged debates, 3+ failed debates in an hour at
   30 %+ of finished ones, runs without heartbeat or waiting job for 10+ min on two checks in a
-  row, OpenRouter < $5 / < $1, ElevenLabs key rejected or < 10 % / < 2 % characters, new top-ups,
+  row, OpenRouter < $5 / < $1, ElevenLabs key rejected or < 10 % / < 2 % characters, a configured model without a provider (`models`, hourly:
+  `alerts.configured_models`), new top-ups,
   disk ≥ 85 % / 95 %; a letter not sent or not delivered goes out at once from `mail_log`
   (`mail`). Antispam: a quiet key per kind and severity (an escalation sends again);
   flagged debates and top-ups are told new by the ids the last check saw (the first check after

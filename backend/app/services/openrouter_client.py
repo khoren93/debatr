@@ -1,5 +1,6 @@
 """Thin async client for the OpenRouter chat completions API."""
 
+import asyncio
 import json
 import logging
 import time
@@ -355,6 +356,26 @@ class OpenRouterClient:
                 "is_free_tier": data.get("is_free_tier"),
             }
         return out
+
+    async def models_without_provider(self, models: list[str]) -> list[str]:
+        """Those of `models` (image models too) that nobody serves any more. A retired model
+        keeps its page with an empty list of endpoints. No clear answer counts as served."""
+
+        async def gone(client: httpx.AsyncClient, model: str) -> bool:
+            try:
+                response = await client.get(f"{self.base_url}/models/{model}/endpoints")
+                if response.status_code == 404:
+                    return True
+                return (
+                    response.status_code == 200 and response.json()["data"].get("endpoints") == []
+                )
+            except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError) as e:
+                logger.warning("Could not check %s: %s", model, e)
+                return False
+
+        async with self._client(read_timeout=10.0) as client:
+            flags = await asyncio.gather(*(gone(client, model) for model in models))
+        return [model for model, flag in zip(models, flags, strict=True) if flag]
 
     async def get_models(self) -> list[dict[str, Any]]:
         """Fetch the model catalogue, cached for MODELS_CACHE_TTL seconds."""

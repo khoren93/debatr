@@ -94,9 +94,9 @@ class ElevenLabsProvider:
     def base_url(self) -> str:
         return settings.ELEVENLABS_BASE_URL.rstrip("/")
 
-    def _client(self) -> httpx.Client:
+    def _client(self, read_timeout: float = 180.0) -> httpx.Client:
         return httpx.Client(
-            timeout=httpx.Timeout(connect=15.0, read=180.0, write=60.0, pool=15.0),
+            timeout=httpx.Timeout(connect=15.0, read=read_timeout, write=60.0, pool=15.0),
             transport=self._transport,
             headers={"xi-api-key": self._api_key},
         )
@@ -109,7 +109,7 @@ class ElevenLabsProvider:
             try:
                 response = client.request(method, url, **kwargs)
             except httpx.HTTPError as e:
-                raise TTSError(f"ElevenLabs connection error: {e}") from e
+                raise TTSError(f"{CONNECTION_ERROR}: {e}") from e
             if response.status_code != 429 and response.status_code < 500:
                 return response
             last = response
@@ -403,6 +403,8 @@ def pick_default_voices(
 
 # --- system key probe ------------------------------------------------------
 
+CONNECTION_ERROR = "ElevenLabs connection error"
+_PROBE_TIMEOUT = 15.0  # status calls only: a hung one held the alerts job until RQ killed it
 _PROBE_OK_TTL = 600.0
 _PROBE_FAIL_TTL = 60.0
 _probe_cache: tuple[float, bool, str | None] | None = None
@@ -424,7 +426,7 @@ def system_key_status(*, force: bool = False) -> tuple[bool, str | None]:
             return ok, reason
     provider = ElevenLabsProvider()
     try:
-        with provider._client() as client:
+        with provider._client(_PROBE_TIMEOUT) as client:
             response = provider._request(
                 client, "GET", f"{provider.base_url}/v1/voices", attempts=1
             )
@@ -477,7 +479,7 @@ def system_quota() -> dict[str, Any] | None:
     provider = ElevenLabsProvider()
     quota: dict[str, Any] | None = None
     try:
-        with provider._client() as client:
+        with provider._client(_PROBE_TIMEOUT) as client:
             response = provider._request(
                 client, "GET", f"{provider.base_url}/v1/user/subscription", attempts=1
             )

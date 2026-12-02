@@ -5,6 +5,8 @@ from app.api.serializers import router_of
 from app.models.models import Debate, DebateParticipant
 from app.services.free_router import (
     FREE_ROUTER_ID,
+    count_words,
+    min_words,
     participant_row,
     pinned_model,
     resolved_participants,
@@ -70,6 +72,15 @@ def test_worth_pinning_skips_classifiers_and_stubs():
     assert not worth_pinning("upstage/solar-pro-3:free", "User Safety: safe")
     assert not worth_pinning("nvidia/nemotron-3.5-content-safety:free", ARGUMENT)
     assert not worth_pinning("meta-llama/llama-guard-4-12b:free", ARGUMENT)
+
+
+def test_the_shortest_turn_follows_the_length():
+    assert [min_words(n) for n in (20, 50, 100, 500)] == [8, 12, 20, 20]
+    twelve = "Remote work wins because it gives people back hours of life daily."
+    assert count_words(twelve) == 12
+    assert worth_pinning("a/b:free", twelve, min_words(50))
+    assert not worth_pinning("a/b:free", "User Safety: safe", min_words(20))
+    assert count_words("在家工作让人们每天节省许多时间并且提高效率") >= 10  # no spaces
 
 
 def test_participant_row_needs_matching_index_and_role():

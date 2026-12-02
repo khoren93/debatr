@@ -58,18 +58,73 @@ def test_generate_gives_up_at_the_deadline(monkeypatch: pytest.MonkeyPatch, even
     assert result.text == "Spaces "  # what was said before the stall is kept
 
 
-def test_timed_out_pinned_model_does_not_fall_back(monkeypatch: pytest.MonkeyPatch):
+def test_silent_pinned_model_gives_the_turn_to_the_router():
     debate = Debate(participants=[DebateParticipant(role="moderator", model_id="qwen/qwen3:free")])
-    calls: list[str] = []
-
-    def generate(model: str) -> orchestrator.GenerationResult:
-        calls.append(model)
-        return orchestrator.GenerationResult(error="No complete answer", timed_out=True)
-
+    silent = orchestrator.GenerationResult(error="No answer within 90 seconds", timed_out=True)
+    answers = Answers(silent, orchestrator.GenerationResult(text=LONG, model="z/m:free"))
     speaker = {"role": "moderator", "model_id": "openrouter/free"}
-    result, used = orchestrator._generate_as(debate, 0, speaker, generate)
-    assert calls == ["qwen/qwen3:free"]  # the turn's time is used up
-    assert result.timed_out and used == "qwen/qwen3:free"
+    result, used = orchestrator._generate_as(debate, 0, speaker, answers, time.monotonic() + 200)
+    assert answers.calls == ["qwen/qwen3:free", "openrouter/free"]
+    assert result.text == LONG and used == "z/m:free"
+    assert debate.participants[0].model_id == "qwen/qwen3:free"  # the pin stays
+
+
+def test_a_pinned_model_that_used_up_the_turn_fails_it():
+    debate = Debate(participants=[DebateParticipant(role="moderator", model_id="qwen/qwen3:free")])
+    answers = Answers(orchestrator.GenerationResult(error="No complete answer", timed_out=True))
+    speaker = {"role": "moderator", "model_id": "openrouter/free"}
+    result, _used = orchestrator._generate_as(debate, 0, speaker, answers, time.monotonic() + 1)
+    assert answers.calls == ["qwen/qwen3:free"] and result.timed_out
+
+
+def test_a_short_answer_survives_a_silent_retry(no_pauses, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(orchestrator, "fallback_models", lambda exclude=(): [])
+    debate = Debate(participants=[DebateParticipant(role="debater", model_id="openrouter/free")])
+    answers = Answers(
+        orchestrator.GenerationResult(text="Short but real words.", model="a/a:free"),
+        orchestrator.GenerationResult(text="Hi.", model="b/b:free"),
+        orchestrator.GenerationResult(error="No answer within 90 seconds", timed_out=True),
+    )
+    result, used = orchestrator._generate_as(debate, 0, _speaker("openrouter/free"), answers)
+    assert result.text == "Short but real words." and used == "a/a:free" and not result.error
+
+
+def test_a_silent_router_hands_over_to_a_proven_model(no_pauses, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(orchestrator, "fallback_models", lambda exclude=(): ["b/steady:free"])
+    debate = Debate(participants=[DebateParticipant(role="debater", model_id="openrouter/free")])
+    answers = Answers(
+        orchestrator.GenerationResult(error="No answer within 90 seconds", timed_out=True),
+        orchestrator.GenerationResult(text=LONG),
+    )
+    result, used = orchestrator._generate_as(debate, 0, _speaker("openrouter/free"), answers)
+    assert answers.calls == ["openrouter/free", "b/steady:free"]
+    assert used == "b/steady:free" and result.text == LONG
+
+
+def test_the_first_text_limit_ends_silence_but_not_a_flowing_answer(
+    monkeypatch: pytest.MonkeyPatch, events
+):
+    async def stream(
+        self: OpenRouterClient, *args: Any, **kwargs: Any
+    ) -> AsyncIterator[StreamChunk]:
+        if first_delay:
+            await asyncio.sleep(first_delay)
+        yield StreamChunk(delta="Hello")
+        await asyncio.sleep(0.2)
+        yield StreamChunk(delta=" there")
+
+    monkeypatch.setattr(OpenRouterClient, "stream_chat_completion", stream)
+
+    def run() -> orchestrator.GenerationResult:
+        return orchestrator._generate(
+            "d", 0, "A", "a/m", [], None, time.monotonic() + 5, first_text_timeout=0.1
+        )
+
+    first_delay = 0.0
+    assert run().text == "Hello there"
+    first_delay = 2.0
+    silent = run()
+    assert silent.timed_out and silent.text == "" and "No answer within" in (silent.error or "")
 
 
 def test_an_empty_answer_counts_as_a_failure(monkeypatch: pytest.MonkeyPatch, events):

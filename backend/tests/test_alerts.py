@@ -124,6 +124,40 @@ def test_each_rule() -> None:
     assert found["topup"].title == "Top-up $10.00" and found["topup"].path == "/admin/users/u1"
 
 
+def test_models_that_left_openrouter() -> None:
+    found = _kinds(Facts(gone_models=[("a/old", ["scenes", "cover check"])]))["models"]
+    assert found.severity == "critical" and "a/old (scenes, cover check)" in found.detail
+    assert found.kind in alert_events.KINDS
+
+
+def test_configured_models_name_their_uses(levers: dict) -> None:
+    levers["free_verdict_model"] = "x/free:free"
+    models = alerts.configured_models()
+    assert models["x/free:free"] == ["free verdict"]
+    assert "scenes" in models[settings.MEDIA_VISUALS_MODEL]
+    assert "" not in models and not any(m.startswith("openrouter/") for m in models)
+
+
+def test_models_without_provider() -> None:
+    import asyncio
+
+    from app.services.openrouter_client import OpenRouterClient
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if "gone" in path:
+            return httpx.Response(200, json={"data": {"endpoints": []}})
+        if "unknown" in path:
+            return httpx.Response(404, json={})
+        if "down" in path:
+            return httpx.Response(503, json={})
+        return httpx.Response(200, json={"data": {"endpoints": [{"name": "P"}]}})
+
+    client = OpenRouterClient(transport=httpx.MockTransport(answer))
+    models = ["a/fine", "a/gone:free", "a/unknown", "a/down"]
+    assert asyncio.run(client.models_without_provider(models)) == ["a/gone:free", "a/unknown"]
+
+
 def test_escalation_has_its_own_quiet_key() -> None:
     low = _kinds(Facts(openrouter_balance=3.0))["openrouter"]
     empty = _kinds(Facts(openrouter_balance=0.2))["openrouter"]

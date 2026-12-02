@@ -5,8 +5,8 @@ account, a debate that starts and a visit of the site (the public API; AI agents
 staff are left out), a failed trending batch (its job). Found by
 `check_alerts_job` (the scheduler, every CHECK_SECONDS on the background queue): a series of
 failed console sign-ins, newly flagged debates, a spike of failed debates, runs without a worker,
-a low OpenRouter balance, a rejected ElevenLabs key or its characters running out, top-ups and a
-full disk. The rules are pure (`decide`) over a snapshot (`Facts`); the job only gathers it.
+a low OpenRouter balance, a configured model that left OpenRouter, a rejected ElevenLabs key or
+its characters running out, top-ups and a full disk. The rules are pure (`decide`) over a snapshot (`Facts`); the job only gathers it.
 
 The console's Settings page mutes kinds (lever `muted_alerts`, catalogue in
 services/alert_events): a muted alert is neither sent nor listed. A change of that list always
@@ -84,6 +84,8 @@ DISK_WARNING = 0.85
 DISK_CRITICAL = 0.95
 BALANCE_KEY = "admin:openrouter_balance"  # shared with the overview (routes_overview)
 BALANCE_SECONDS = 300
+MODELS_CHECKED_KEY = "alerts:models:checked"
+MODELS_CHECK_SECONDS = HOUR
 SIGNUPS_PER_HOUR = 30
 DEBATES_PER_HOUR = 30
 VISITS_PER_HOUR = 60
@@ -509,6 +511,7 @@ class Facts:
     stuck_debates: int = 0
     stuck_media: int = 0
     openrouter_balance: float | None = None
+    gone_models: list[tuple[str, list[str]]] = field(default_factory=list)  # (model, used for)
     elevenlabs_rejected: str | None = None  # the reason, when the system key is refused
     elevenlabs_used: int | None = None
     elevenlabs_limit: int | None = None
@@ -583,6 +586,19 @@ def decide(f: Facts) -> list[Alert]:
                 "critical" if critical else "warning",
                 "/admin/system#providers",
                 quiet=(6 if critical else 12) * HOUR,
+            )
+        )
+    if f.gone_models:
+        n = len(f.gone_models)
+        rows = [f"{model} ({', '.join(uses)})" for model, uses in f.gone_models]
+        alerts.append(
+            Alert(
+                "models",
+                f"{_plural(n, 'configured model')} no longer on OpenRouter",
+                f"{_listing(rows, 6)} · pick another in Settings or the server's .env",
+                "critical",
+                "/admin/settings",
+                quiet=12 * HOUR,
             )
         )
     if f.elevenlabs_rejected:
@@ -726,6 +742,48 @@ def _openrouter_balance(redis: Redis) -> float | None:
     return balance
 
 
+def configured_models() -> dict[str, list[str]]:
+    """Every model the site is set to use -> what for (levers and env settings)."""
+    levers = runtime_settings.current_sync()
+    visuals = settings.MEDIA_VISUALS_MODEL or settings.VERDICT_MODEL
+    named = [
+        ("verdict", settings.VERDICT_MODEL),
+        ("free verdict", levers.free_verdict_model),
+        ("scenes", visuals),
+        ("sketches", settings.MEDIA_SKETCH_MODEL),
+        ("pictures", settings.MEDIA_IMAGE_MODEL),
+        ("topics", levers.topic_model),
+        ("topic review", levers.topic_review_model),
+        ("fact-check", settings.FACT_CHECK_MODEL),
+        *(("fallback", m.strip()) for m in settings.SERVICE_FALLBACK_MODELS.split(",")),
+    ]
+    if levers.ai_covers != "off":
+        named += [
+            ("cover brief", settings.COVER_DIRECTOR_MODEL),
+            ("covers", settings.COVER_IMAGE_MODEL),
+            ("cover check", settings.COVER_CHECK_MODEL or visuals),
+        ]
+    out: dict[str, list[str]] = {}
+    for use, model in named:
+        # openrouter/* are routers: they have no endpoints of their own.
+        if model and not model.startswith("openrouter/"):
+            out.setdefault(model, []).append(use)
+    return out
+
+
+def _gone_models(redis: Redis) -> list[tuple[str, list[str]]]:
+    """Configured models without a provider (asked once an hour)."""
+    if not settings.OPENROUTER_API_KEY:
+        return []
+    if not redis.set(MODELS_CHECKED_KEY, "1", nx=True, ex=MODELS_CHECK_SECONDS):
+        return []
+    from app.services.openrouter_client import OpenRouterClient
+
+    models = configured_models()
+    gone = asyncio.run(OpenRouterClient().models_without_provider(list(models)))
+    return [(model, models[model]) for model in gone]
+
+
 def _disk_used() -> float | None:
     root = settings.media_root_path
     try:
@@ -787,11 +845,18 @@ def gather(db: Session, redis: Redis, now: datetime) -> Facts:
     ]
 
     facts.openrouter_balance = _openrouter_balance(redis)
+    facts.gone_models = _gone_models(redis)
     if settings.ELEVENLABS_API_KEY:
-        from app.services.media.tts.elevenlabs import system_key_status, system_quota
+        from app.services.media.tts.elevenlabs import (
+            CONNECTION_ERROR,
+            system_key_status,
+            system_quota,
+        )
 
         ok, reason = system_key_status()
-        if not ok:
+        if not ok and (reason or "").startswith(CONNECTION_ERROR):
+            pass  # no answer says nothing about the key
+        elif not ok:
             facts.elevenlabs_rejected = reason or "the key does not work"
         else:
             quota = system_quota()

@@ -62,7 +62,7 @@ def test_topic_levers_follow_the_env(monkeypatch: pytest.MonkeyPatch) -> None:
     levers = runtime_settings.resolve({})
     assert (levers.trending_daily_topics, levers.trending_shown_topics) == (60, 30)
     assert levers.topic_model == "openai/gpt-5.5-mini"
-    assert levers.topic_review_model == "google/gemini-2.5-flash"
+    assert levers.topic_review_model == "google/gemini-3.5-flash-lite"
     stored = runtime_settings.resolve({"topic_model": "x-ai/grok-4", "trending_shown_topics": 0})
     assert stored.topic_model == "x-ai/grok-4"
     assert stored.trending_shown_topics == 30  # below the limit: the env value
@@ -403,7 +403,7 @@ async def test_changing_a_lever_needs_sudo_and_a_reason(
         assert "broken/entry" not in models
         # Models the levers name stay listed after they leave the catalogue.
         assert models["anthropic/claude-haiku-5.5"]["name"] == "anthropic/claude-haiku-5.5"
-        assert "google/gemini-2.5-flash" in models
+        assert "google/gemini-3.5-flash-lite" in models
         refused = await client.put("/api/admin/settings/maintenance", json=body)
         assert refused.status_code == 403 and refused.headers.get(SUDO_HEADER) == "required"
         app.dependency_overrides[current_admin] = lambda: _ctx("admin", sudo=True)

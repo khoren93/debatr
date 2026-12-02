@@ -74,6 +74,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`reverse_proxy debatr-frontend:80`) instead of a fixed container name; `ai-debates-frontend-1`
   stays an alias until the proxy is switched.
 
+### Fixed
+
+- **Models that leave OpenRouter no longer break the site.** Service calls (verdict structuring,
+  gallery check, scenes, sketches, picture checks, cover briefs, topics) fall back to
+  `SERVICE_FALLBACK_MODELS` when their model is gone or a `:free` one fails; an hourly Telegram
+  alert names configured models without a provider. New defaults for the retired ones:
+  `FREE_VERDICT_MODEL` (Nemotron 3.5 Super VL), `MEDIA_VISUALS_MODEL` and `TOPIC_REVIEW_MODEL`
+  (Gemini 3.5 Flash Lite).
+- Free Router debates survive a silent model: no text for `FREE_FIRST_TEXT_TIMEOUT` (90 s) gives
+  the turn to another free model instead of stopping the debate. Short host lines and turns in
+  languages without spaces are no longer asked again needlessly.
+- A hanging ElevenLabs status check no longer kills the alerts job or reads as a rejected key.
+
 ## [1.9.0] - 2026-10-21
 
 ### Added

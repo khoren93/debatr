@@ -96,6 +96,13 @@ EVENTS: tuple[AlertEvent, ...] = (
         "ElevenLabs key or characters",
         "The system key is rejected, or under 10 % of the characters are left.",
     ),
+    AlertEvent(
+        "models",
+        "system",
+        "Model left OpenRouter",
+        "A model the site is set to use (verdict, scenes, topics, covers...) has no provider any "
+        "more; checked hourly.",
+    ),
     AlertEvent("disk", "system", "Disk filling up", "85 % full, critical at 95 %."),
     AlertEvent(
         "mail",

@@ -39,6 +39,9 @@ class Settings(BaseSettings):
     # turn until TURN_JOB_TIMEOUT kills the job (and the debate). Keep it well below that one:
     # the job also designs the turn's scenes.
     LLM_TURN_TIMEOUT: float = 300.0
+    # A Free Router participant's model that shows no text for this long gives the turn to another
+    # free model (within LLM_TURN_TIMEOUT): some hang or think for minutes.
+    FREE_FIRST_TEXT_TIMEOUT: float = 90.0
 
     # Worker
     TURN_JOB_TIMEOUT: int = 600  # seconds per LLM turn job
@@ -93,10 +96,14 @@ class Settings(BaseSettings):
     )
     # The same job for a debate whose participants all argue on free models, so it costs
     # nothing: a `:free` model (empty = VERDICT_MODEL). The console's lever overrides it.
-    FREE_VERDICT_MODEL: str = "minimax/minimax-m3.1-flash:free"
+    FREE_VERDICT_MODEL: str = "nvidia/nemotron-3.5-super-vl:free"
+    # Who takes over a service call (verdict structuring, gallery check, scenes, topics...) whose
+    # model left OpenRouter, or whose `:free` model failed: the first of these that is another
+    # model (comma separated; empty = no fallback). ~$0.0005 a call, system cost.
+    SERVICE_FALLBACK_MODELS: str = "openai/gpt-4o-mini,google/gemini-3.5-flash-lite"
     # Model that designs the visual scenes (charts, drawn schemes) per turn; empty =
     # VERDICT_MODEL. Runs on the system key and is not billed to the user (~$0.01/debate).
-    MEDIA_VISUALS_MODEL: str = "google/gemini-2.5-flash"
+    MEDIA_VISUALS_MODEL: str = "google/gemini-3.5-flash-lite"
     MEDIA_VISUALS_CONCURRENCY: int = 4
     # Illustrator of "sketch" scenes (SVG line art, sanitized), system key, not billed; empty =
     # the visuals model. anthropic/claude-haiku-5.5 draws cleaner but takes ~13 s.
@@ -139,7 +146,7 @@ class Settings(BaseSettings):
     # and the independent safety review of the trending lists (another vendor on purpose). System
     # key, not billed (~$0.03 a batch, ~$0.0001 an idea). The console's levers override both.
     TOPIC_MODEL: str = "anthropic/claude-haiku-5.5"
-    TOPIC_REVIEW_MODEL: str = "google/gemini-2.5-flash"
+    TOPIC_REVIEW_MODEL: str = "google/gemini-3.5-flash-lite"
     TOPIC_IDEAS_PER_HOUR: int = 40  # AI topic ideas per account and hour (0 = no limit)
     MEDIA_GAP_MS: int = 600
     MEDIA_LOUDNESS_LUFS: float = -16.0

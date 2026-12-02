@@ -13,8 +13,9 @@ it, before any text reaches the viewers, and asks the router again; an answer to
 turn is asked again too (`orchestrator._ask_router`). Only a real turn pins its model.
 
 The router sometimes picks a classifier for every try of a turn (seen with a content-safety
-model, several debates in a row), which used to stop the debate. Then the turn goes to a free
-model that argued well lately instead (`fallback_models`, from `provider_usage`), and that model
+model, several debates in a row), or its pick fails, stays silent (FREE_FIRST_TEXT_TIMEOUT) or
+writes next to nothing, which used to stop the debate. Then the turn goes to a free model that
+argued well lately instead (`fallback_models`, from `provider_usage`), and that model
 is pinned like any router pick.
 """
 
@@ -29,7 +30,9 @@ from app.models.models import DebateParticipant, ProviderUsage, utcnow
 FREE_ROUTER_ID = "openrouter/free"  # mirrors FREE_ROUTER_ID in frontend/src/lib/modelNames.ts
 FREE_SUFFIX = ":free"
 MAX_MODEL_ID_LENGTH = 200  # ParticipantConfig.model_id
-MIN_PIN_WORDS = 20  # the shortest turns ask for ~50 words (prompt_builder.LENGTH_WORDS)
+MIN_PIN_WORDS = 20  # the most that is asked of a turn (`min_words`)
+HOST_MIN_WORDS = 8  # "Thank you. GPT, your closing statement, please."
+CJK_CHARS_PER_WORD = 2
 NON_CHAT_MARKERS = ("guard", "safety", "moderation")  # classifiers among the free models
 
 
@@ -74,9 +77,31 @@ def is_classifier(model_id: str) -> bool:
     return any(m in lowered for m in NON_CHAT_MARKERS)
 
 
-def worth_pinning(model_id: str, text: str) -> bool:
+def min_words(budget: int) -> int:
+    """The shortest answer that counts as a turn of about `budget` words."""
+    return max(HOST_MIN_WORDS, min(MIN_PIN_WORDS, budget // 4))
+
+
+def _unspaced(char: str) -> bool:
+    """A character of a script written without spaces (Chinese, Japanese, Thai, Lao, Khmer)."""
+    code = ord(char)
+    return (
+        0x3040 <= code <= 0x30FF
+        or 0x3400 <= code <= 0x9FFF
+        or 0x0E00 <= code <= 0x0EFF
+        or 0x1780 <= code <= 0x17FF
+    )
+
+
+def count_words(text: str) -> int:
+    """Words of `text`; scripts without spaces count by characters."""
+    unspaced = sum(1 for c in text if _unspaced(c))
+    return max(len(text.split()), unspaced // CJK_CHARS_PER_WORD)
+
+
+def worth_pinning(model_id: str, text: str, least: int = MIN_PIN_WORDS) -> bool:
     """Whether an answer looks like a debate turn, so its model may speak for the participant."""
-    return len(text.split()) >= MIN_PIN_WORDS and not is_classifier(model_id)
+    return count_words(text) >= least and not is_classifier(model_id)
 
 
 def resolved_participants(
@@ -90,9 +115,9 @@ def resolved_participants(
     return resolved
 
 
-# --- fallback models (when the router keeps picking classifiers) -------------------------------
+# --- fallback models (when the router gives no usable answer) -----------------------------------
 
-FALLBACK_DAYS = 7
+FALLBACK_DAYS = 30  # a quiet week must not leave the list empty
 FALLBACK_LIMIT = 3
 FALLBACK_MIN_ANSWERS = 2
 FALLBACK_MIN_SUCCESS = 0.8

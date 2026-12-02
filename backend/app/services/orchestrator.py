@@ -39,9 +39,13 @@ from app.services.formats import Format, format_of
 from app.services.free_quota import is_free_model, wait_for_slot
 from app.services.free_router import (
     FREE_ROUTER_ID,
+    HOST_MIN_WORDS,
+    MIN_PIN_WORDS,
+    count_words,
     fallback_models,
     is_classifier,
     is_free_router,
+    min_words,
     participant_row,
     pinned_model,
     routed_model,
@@ -59,6 +63,7 @@ from app.services.moderation import (
     should_auto_publish,
 )
 from app.services.openrouter_client import OpenRouterClient, OpenRouterError
+from app.services.prompt_builder import length_words
 from app.services.scheduler import ScheduledTurn, speaker_role_for
 from app.services.studio import (
     claims_prompt,
@@ -97,7 +102,7 @@ class GenerationResult:
     usage: dict[str, Any] = field(default_factory=dict)
     error: str | None = None
     stopped: bool = False
-    timed_out: bool = False  # no complete answer within LLM_TURN_TIMEOUT
+    timed_out: bool = False  # no complete answer in time (LLM_TURN_TIMEOUT, first text limit)
     retryable: bool = False  # a passing failure (rate limit, 5xx, connection, empty answer)
     rerouted: bool = False  # the router picked a classifier: dropped before any text, ask again
     model: str | None = None  # as named by the response (a router names the model it picked)
@@ -268,9 +273,12 @@ def _generate(
     api_key: str | None,
     deadline: float,
     purpose: str = "turn",
+    first_text_timeout: float | None = None,
 ) -> GenerationResult:
     """Stream one LLM response, forwarding deltas to subscribers, until `deadline`
-    (`time.monotonic()`; see LLM_TURN_TIMEOUT). Every try is booked in `provider_usage`."""
+    (`time.monotonic()`; see LLM_TURN_TIMEOUT). `first_text_timeout`: give up earlier when no
+    text came by then; once it flows only the deadline counts. Every try is booked in
+    `provider_usage`."""
     if api_key is None and is_free_model(model_id) and not wait_for_slot(deadline):
         return GenerationResult(
             error="Free models are busy (OpenRouter's per-minute limit); resume in a minute",
@@ -288,7 +296,8 @@ def _generate(
         started = time.monotonic()
         stream = client.stream_chat_completion(model_id, messages, api_key=api_key)
         try:
-            async with asyncio.timeout(max(0.0, deadline - time.monotonic())):
+            remaining = max(0.0, deadline - time.monotonic())
+            async with asyncio.timeout(min(remaining, first_text_timeout or remaining)) as limit:
                 async for chunk in stream:
                     if chunk.usage:
                         result.usage = _normalize_usage(chunk.usage)
@@ -308,6 +317,9 @@ def _generate(
                         continue
                     if result.ttft_ms is None:
                         result.ttft_ms = int((time.monotonic() - started) * 1000)
+                        left = max(0.0, deadline - time.monotonic())
+                        if math.isfinite(left):
+                            limit.reschedule(asyncio.get_running_loop().time() + left)
                     result.text += chunk.delta
                     publish_event(
                         debate_id,
@@ -324,7 +336,10 @@ def _generate(
                         break
         except TimeoutError:
             logger.warning("%s gave no complete answer in time (debate %s)", model_id, debate_id)
-            result.error = f"No complete answer within {settings.LLM_TURN_TIMEOUT:.0f} seconds"
+            if first_text_timeout and not result.text and time.monotonic() < deadline:
+                result.error = f"No answer within {first_text_timeout:.0f} seconds"
+            else:
+                result.error = f"No complete answer within {settings.LLM_TURN_TIMEOUT:.0f} seconds"
             result.timed_out = True
             result.error_kind = "timeout"
         except OpenRouterError as e:
@@ -391,6 +406,12 @@ def _failure(speaker: str, model_id: str, error: str | None) -> str:
     return f"{speaker} ({model_id}) could not answer: {error or 'no answer'}"
 
 
+def _first_text_timeout(speaker: dict[str, Any]) -> float | None:
+    """Only Free Router participants: a model someone chose may think as long as it needs."""
+    requested = str(speaker.get("model_id") or "")
+    return settings.FREE_FIRST_TEXT_TIMEOUT or None if is_free_router(requested) else None
+
+
 def _with_retries(
     debate_id: str, generate: Callable[[str], GenerationResult], model: str, deadline: float
 ) -> GenerationResult:
@@ -410,20 +431,27 @@ def _with_retries(
 
 
 def _ask_router(
-    debate_id: str, generate: Callable[[str], GenerationResult], deadline: float
+    debate_id: str,
+    generate: Callable[[str], GenerationResult],
+    deadline: float,
+    least: int = MIN_PIN_WORDS,
 ) -> GenerationResult:
     """A Free Router answer, asked again while it is too short for a turn (a model that only
-    greets, refuses or labels the text); the last one stands if none is better."""
+    greets, refuses or labels the text). Without a better one the longest short answer stands,
+    also when a later try fails."""
     result = _with_retries(debate_id, generate, FREE_ROUTER_ID, deadline)
+    best = result
     for _ in range(ROUTER_TRIES - 1):
-        if result.error or result.stopped or worth_pinning(result.model or "", result.text):
+        if result.error or result.stopped or worth_pinning(result.model or "", result.text, least):
             break
         if time.monotonic() + 10 > deadline or _stop_requested(debate_id):
             break
-        words = len(result.text.split())
+        words = count_words(result.text)
         logger.warning("Free Router's %s wrote %d words, asking again", result.model, words)
         result = _with_retries(debate_id, generate, FREE_ROUTER_ID, deadline)
-    return result
+        if not result.error and (best.error or count_words(result.text) > count_words(best.text)):
+            best = result
+    return result if result.stopped else best
 
 
 def _answer_without_router(
@@ -431,22 +459,29 @@ def _answer_without_router(
     generate: Callable[[str], GenerationResult],
     deadline: float,
     failed: GenerationResult,
+    exclude: list[str],
+    least: int = MIN_PIN_WORDS,
 ) -> GenerationResult:
-    """The router picked a classifier on every try: a free model that argued well lately
-    answers instead (`free_router.fallback_models`); the router's failure stands if none can."""
-    for candidate in fallback_models(exclude=[failed.model or ""]):
+    """The router gave nothing usable: a free model that argued well lately answers instead
+    (`free_router.fallback_models`); the router's result stands if none can."""
+    for candidate in fallback_models(exclude=[*exclude, failed.model or ""]):
         if time.monotonic() + 10 > deadline or _stop_requested(debate_id):
             break
         logger.warning(
-            "Free Router kept picking %s for debate %s; %s answers instead",
-            failed.model,
+            "No usable Free Router answer for debate %s (%s: %s); %s answers instead",
             debate_id,
+            failed.model,
+            failed.error or "too short",
             candidate,
         )
         result = generate(candidate)
-        if result.text and not result.error:
-            result.model = result.model or candidate
+        result.model = result.model or candidate
+        if result.stopped:
             return result
+        if not result.error and worth_pinning(result.model, result.text, least):
+            return result
+        if failed.error and not result.error:
+            failed = result  # short, but better than stopping the debate
     return failed
 
 
@@ -473,13 +508,15 @@ def _generate_as(
     speaker: dict[str, Any],
     generate: Callable[[str], GenerationResult],
     deadline: float = math.inf,
+    least: int = MIN_PIN_WORDS,
 ) -> tuple[GenerationResult, str]:
     """Generate a participant's turn; returns the result and the model that answered it.
 
     Passing failures are tried again (`_with_retries`). A Free Router participant speaks with
     the free model its first answer was routed to (`services/free_router`); when that model
-    fails before writing anything, the router answers the turn instead and the pin stays. The
-    router is asked again when it picks a classifier or writes too little (`_ask_router`)."""
+    fails or times out before writing anything, the router answers the turn instead and the pin
+    stays. The router is asked again when it picks a classifier or writes fewer than `least`
+    words (`_ask_router`); then proven free models are (`_answer_without_router`)."""
     requested = str(speaker.get("model_id") or settings.DEFAULT_MODEL_ID)
     if not is_free_router(requested):
         return _with_retries(str(debate.id), generate, requested, deadline), requested
@@ -488,7 +525,8 @@ def _generate_as(
     # A pinned model the admin console turned off: the router answers, the pin stays.
     if pinned and pinned not in runtime_settings.current_sync().disabled_models:
         result = generate(pinned)
-        if result.text or result.stopped or result.timed_out or not result.error:
+        out_of_time = time.monotonic() + 10 > deadline
+        if result.text or result.stopped or not result.error or out_of_time:
             return result, pinned
         logger.warning(
             "Pinned %s failed for debate %s (%s), asking the router",
@@ -496,16 +534,20 @@ def _generate_as(
             debate.id,
             result.error,
         )
-    result = _ask_router(str(debate.id), generate, deadline)
-    if result.error_kind == "classifier" and not result.text and not result.stopped:
-        result = _answer_without_router(str(debate.id), generate, deadline, result)
+    result = _ask_router(str(debate.id), generate, deadline, least)
+    usable = not result.error and worth_pinning(result.model or "", result.text, least)
+    broken = bool(result.error and result.text)  # half an answer is shown as it is
+    if not usable and not broken and not result.stopped:
+        result = _answer_without_router(
+            str(debate.id), generate, deadline, result, [pinned] if pinned else [], least
+        )
     answered = routed_model(result.model)
     if (
         answered
         and row is not None
         and not pinned
         and not result.error
-        and worth_pinning(answered, result.text)
+        and worth_pinning(answered, result.text, least)
     ):
         row.model_id = answered  # committed with the turn
         logger.info("Debate %s: participant %s pinned to %s", debate.id, index, answered)
@@ -822,10 +864,20 @@ def process_turn_job(debate_id: str, seq_index: int) -> None:
                     debate_id,
                     started,
                     lambda model: _generate(
-                        debate_id, seq_index, speaker_name, model, messages, api_key, deadline
+                        debate_id,
+                        seq_index,
+                        speaker_name,
+                        model,
+                        messages,
+                        api_key,
+                        deadline,
+                        first_text_timeout=_first_text_timeout(speaker),
                     ),
                 ),
                 deadline,
+                HOST_MIN_WORDS
+                if turn.is_moderator
+                else min_words(length_words(str(conf.get("length_preset") or "medium"))),
             )
             visuals: dict[str, Any] = {}
             if has_markers(result.text):
@@ -917,9 +969,11 @@ def conduct_verdict_job(debate_id: str, seq_index: int) -> None:
                         api_key,
                         deadline,
                         purpose="verdict",
+                        first_text_timeout=_first_text_timeout(moderator),
                     ),
                 ),
                 deadline,
+                min_words(fmt.verdict_words(conf)),
             )
             saved = _save_turn(
                 db,
